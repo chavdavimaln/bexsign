@@ -318,11 +318,21 @@ export function insertBlocksAtRange(range, html, root) {
 const ALLOWED_TAGS = new Set([
   'P', 'BR', 'B', 'STRONG', 'I', 'EM', 'U', 'S', 'STRIKE', 'DEL', 'SUB', 'SUP', 'UL', 'OL', 'LI', 'TABLE', 'THEAD',
   'TBODY', 'TFOOT', 'TR', 'TD', 'TH', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'BLOCKQUOTE', 'SPAN', 'A', 'HR', 'DIV', 'PRE',
-  'CODE'
+  'CODE', 'IMG'
 ]);
+/**
+ * A picture may stay in a pasted document only if it will still be there when the document is signed and read
+ * back years later: one of this BexSign's own uploads, or the bytes themselves in a data: URL. A picture loaded
+ * from somebody else's website is dropped - it would tell that site when the document is opened and by whom,
+ * and it turns into a broken box the day that site changes.
+ */
+const safeImageSrc = (value) => {
+  const src = String(value || '').trim();
+  return /^\/uploads\//i.test(src) || /^data:image\/(png|jpe?g|gif|webp|bmp);base64,/i.test(src);
+};
 const DROP_TAGS = new Set([
   'SCRIPT', 'STYLE', 'META', 'LINK', 'TITLE', 'HEAD', 'IFRAME', 'OBJECT', 'EMBED', 'NOSCRIPT', 'TEMPLATE', 'SVG',
-  'CANVAS', 'INPUT', 'BUTTON', 'SELECT', 'TEXTAREA', 'FORM', 'IMG', 'PICTURE', 'VIDEO', 'AUDIO', 'XML'
+  'CANVAS', 'INPUT', 'BUTTON', 'SELECT', 'TEXTAREA', 'FORM', 'PICTURE', 'VIDEO', 'AUDIO', 'XML'
 ]);
 const KEPT_STYLES = [
   'font-weight', 'font-style', 'text-decoration-line', 'text-align', 'color', 'background-color', 'font-size',
@@ -375,8 +385,14 @@ export function sanitizePastedHtml(html) {
         const name = attr.name.toLowerCase();
         if (tag === 'A' && name === 'href' && /^(https?:|mailto:)/i.test(attr.value.trim())) return;
         if ((tag === 'TD' || tag === 'TH') && (name === 'colspan' || name === 'rowspan')) return;
+        if (tag === 'IMG' && name === 'src' && safeImageSrc(attr.value)) return;
+        if (tag === 'IMG' && name === 'alt') return;
         child.removeAttribute(attr.name);
       });
+      if (tag === 'IMG' && !child.getAttribute('src')) {
+        child.remove();
+        return;
+      }
       const kept = style ? keptStyle(style) : '';
       if (kept) child.setAttribute('style', kept);
       if (tag === 'SPAN' && !kept) child.replaceWith(...child.childNodes);

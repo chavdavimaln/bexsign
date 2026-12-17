@@ -10,7 +10,7 @@
 const db = require('../db');
 const bucket = require('./docBucket');
 const helpers = require('./requestHelpers');
-const { generateSignedDocumentPdf, generateCompletionCertificatePdf, formatDateTime } = require('./completedPdfGenerator');
+const { generateSignedDocumentPdf, generateCompletionCertificatePdf, formatDateTime, loadBodyImages } = require('./completedPdfGenerator');
 const { sendDocumentCompletedEmail } = require('./emailService');
 const { getOrCreateDocumentIdentifier } = require('./documentIdentifier');
 const { recordFingerprint, isCurrentIssuedPdf } = require('./pdfFingerprints');
@@ -81,7 +81,8 @@ async function buildCompletedRequestFiles(documentId) {
       sections,
       signerSummary,
       completedAt,
-      sender
+      sender,
+      bodyImages: await loadBodyImages(d.text)
     });
 
     let fileName = safeFileName(d.name, `Document ${i + 1}`);
@@ -353,7 +354,8 @@ async function buildProgressCopy(documentId, { email = '', fileIndex = 0 } = {})
     bexsignDocId: documents.length > 1 ? `${bexId}-${index + 1}` : bexId,
     sections,
     statusLine,
-    sender: await helpers.getRequestSender(doc)
+    sender: await helpers.getRequestSender(doc),
+    bodyImages: await loadBodyImages(target.text)
   });
   const fileName = safeFileName(target.name, `Document ${index + 1}`);
   const hash = await recordFingerprint(buffer, {

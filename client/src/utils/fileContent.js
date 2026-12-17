@@ -6,8 +6,12 @@
  * POST /api/documents/extract-text, which answers with what belongs on the page:
  *
  *   kind 'text'    the words of the document
+ *   kind 'rich'    HTML: a PDF that holds pictures as well as words, both in the order they appear down the page
  *   kind 'image'   HTML with <img> tags: a picture, or the pages of a scan that has no text layer
  *   kind 'none'    nothing could be read; the caller falls back to the standard text for the document's name
+ *
+ * Every kind but 'none' comes back in `text`, which the editor renders as HTML when it carries tags. Callers
+ * therefore do not have to branch on the kind to show a document.
  *
  * Nothing is stored by this call - the file itself is uploaded later, when the draft is saved. A server that
  * cannot be reached is not an error the user has to act on: the document is still added, with the standard text,
@@ -15,7 +19,7 @@
  */
 import { API_BASE, authHeaders } from './api';
 
-/** @typedef {{ text: string, kind: 'text'|'image'|'none', pages: number }} FileContent */
+/** @typedef {{ text: string, kind: 'text'|'rich'|'image'|'none', pages: number }} FileContent */
 
 /**
  * Reads several files in one request.

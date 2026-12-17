@@ -70,14 +70,10 @@ const ALL_KEYS = CATALOG.map(([key]) => key);
 
 const DEFAULT_GRANTS = {
   manager: ALL_KEYS,
-  leader: [
-    'documents.view_own', 'documents.view_team', 'documents.create', 'documents.send', 'documents.recall', 'documents.download',
-    'templates.view', 'templates.create', 'templates.edit', 'templates.share',
-    'signatures.manage',
-    'reports.view', 'reports.export', 'reports.schedule',
-    'users.view', 'users.invite',
-    'security.document_validity', 'security.activity_history'
-  ],
+  // A leader runs the organization alongside a manager: they may change anything in BexSign, give access to
+  // anyone, and work with every document, template, user, setting and compliance record. Narrowing what one
+  // leader may do is done by taking permissions away from them in Settings > Permissions, not here.
+  leader: ALL_KEYS,
   team_member: [
     'documents.view_own', 'documents.create', 'documents.send', 'documents.download',
     'templates.view', 'templates.create',

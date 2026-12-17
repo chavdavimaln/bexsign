@@ -7,6 +7,25 @@ const requestHelpers = require('../utils/requestHelpers');
 const { sendPasswordResetEmail, sendPasswordChangedEmail } = require('../utils/emailService');
 const { notify, logActivity, logFailedAccess } = require('../utils/platformEvents');
 const { buildSession } = require('../utils/authSession');
+const { isLiveMode, LIVE_SIGN_IN_MESSAGE } = require('../utils/liveMode');
+
+/**
+ * On the live server BexSign has no sign-in of its own: people arrive from BexSync. Refusing the password routes
+ * here, and not only on the sign-in page, is what actually closes them - a page left open in a browser or a
+ * direct call cannot sign in around a hidden form.
+ */
+const refuseWhenLive = (req, res, next) => {
+    if (!isLiveMode()) return next();
+    return res.status(403).json({ success: false, error: LIVE_SIGN_IN_MESSAGE, liveMode: true });
+};
+
+// @route   GET /api/auth/mode (also /api/mode)
+// @desc    Which sign-in the page should show: the BexSync notice on a live server, or the local development
+//          sign-in on a developer's computer. Public, because it is read before anybody has signed in.
+// @access  Anyone
+router.get(['/mode', '/auth/mode'], (req, res) => {
+    res.json({ success: true, liveMode: isLiveMode() });
+});
 
 // A new account is announced to the people who manage users
 const announceNewUser = (user, how) => notify({
@@ -22,7 +41,7 @@ const announceNewUser = (user, how) => notify({
 
 // @route   POST /api/register or /api/auth/register
 // @desc    Register a new BexSign user & save to MySQL database
-router.post(['/register', '/auth/register'], async (req, res) => {
+router.post(['/register', '/auth/register'], refuseWhenLive, async (req, res) => {
     const { firstName, lastName, first_name, last_name, email, password, company, job_title } = req.body;
     // The register page only asks for email + password; the name starts as the email's local part (editable in My Profile)
     const userFirstName = firstName || first_name || String(email || '').split('@')[0] || 'User';
@@ -66,7 +85,7 @@ router.post(['/register', '/auth/register'], async (req, res) => {
 
 // @route   POST /api/login or /api/auth/login
 // @desc    Authenticate user & get token (Saves user to MySQL if first login)
-router.post(['/login', '/auth/login'], async (req, res) => {
+router.post(['/login', '/auth/login'], refuseWhenLive, async (req, res) => {
     const { email, password } = req.body;
 
     if (!email || !password) {

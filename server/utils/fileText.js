@@ -5,7 +5,8 @@
  * as *the file they picked* - not as a stand-in. This module is the one place that reads a file and answers with
  * what belongs on the page:
  *
- *   PDF with a text layer   -> its text, paragraph by paragraph
+ *   PDF with a text layer   -> its text, paragraph by paragraph, with any pictures drawn in the document put
+ *                              back where they sit on the page
  *   .docx / .doc            -> the text of the document
  *   .txt / .md / .rtf       -> the text itself
  *   a picture, or a scanned -> the page images, saved in the doc bucket and referenced from the HTML, so the
@@ -28,6 +29,17 @@ const MAX_IMAGE_PAGES = 30;
 const MAX_TEXT_CHARS = 400000;
 /** Below this, what pdf.js found is page furniture (a stamp, a page number), not a text layer. */
 const MIN_TEXT_CHARS = 20;
+
+/* Pictures drawn inside a PDF that also has text (a logo, a chart, a photograph). They are lifted out and put
+ * back into the page in reading order, so the editor shows the document the sender actually picked. */
+/** Pages searched for pictures. Past this the document is text only, which keeps a long contract quick to open. */
+const MAX_EMBEDDED_IMAGE_PAGES = 30;
+/** At most this many pictures per document, so a page of thumbnails cannot fill the bucket. */
+const MAX_EMBEDDED_IMAGES = 80;
+/** Smaller than this on either side and it is a rule, a bullet or a texture, not a picture worth keeping. */
+const MIN_EMBEDDED_IMAGE_PX = 16;
+/** A picture narrower than this share of the text column is drawn at its own size rather than stretched. */
+const MIN_EMBEDDED_IMAGE_WIDTH_PCT = 8;
 
 const extensionOf = (name) => String(name || '').split('.').pop().toLowerCase();
 
@@ -60,6 +72,73 @@ function openPdf(buffer) {
 }
 
 /**
+ * The pieces pdf.js reports for a page, gathered back into lines. A PDF stores runs of glyphs, not lines, so a
+ * line is rebuilt from the runs that share a baseline.
+ *
+ * Each line is `{ text, y, left, right, height }` in PDF user space, where y grows upwards from the foot of the
+ * page. Both `pdfText` and `pdfRichContent` read a page through this, so the words come out the same either way.
+ */
+function collectLines(content) {
+  const lines = [];
+  let line = null;
+  const close = () => {
+    if (line && line.text.trim()) lines.push(line);
+    line = null;
+  };
+  for (const item of content.items) {
+    if (typeof item.str !== 'string') continue;
+    const x = item.transform[4];
+    const y = item.transform[5];
+    const height = item.height || 0;
+    if (line && Math.abs(y - line.y) > Math.max(2, (line.height || height || 10) * 0.6)) close();
+    if (!line) line = { text: '', y, left: x, right: x, height };
+    // A visible gap between two pieces on the same line is a space the PDF did not store
+    if (line.text && !/\s$/.test(line.text) && !/^\s/.test(item.str) && x - line.right > (height || 10) * 0.2) line.text += ' ';
+    line.text += item.str;
+    line.right = Math.max(line.right, x + (item.width || 0));
+    line.height = Math.max(line.height, height);
+    if (item.hasEOL) close();
+  }
+  close();
+  return lines;
+}
+
+/**
+ * Lines gathered into paragraphs: `[{ text, top, bottom }]`, top and bottom in PDF user space.
+ *
+ * A larger vertical gap (or a jump back up the page, which means a new column) starts a paragraph; a line that
+ * reached the right margin was wrapped there by the original page width, so it is joined back onto the one above.
+ * Joining the paragraphs with a blank line gives exactly the page text `pdfText` has always returned.
+ */
+function groupParagraphs(lines) {
+  if (lines.length === 0) return [];
+  const left = Math.min(...lines.map((l) => l.left));
+  const width = Math.max(...lines.map((l) => l.right)) - left;
+  const blocks = [];
+  let block = null;
+  lines.forEach((current, i) => {
+    const value = current.text.replace(/\s+/g, ' ').trim();
+    if (i === 0) {
+      block = { text: value, top: current.y, bottom: current.y };
+      return;
+    }
+    const previous = lines[i - 1];
+    const gap = previous.y - current.y;
+    const lineHeight = Math.max(previous.height, current.height, 8);
+    const wrapped = width > 0 && (previous.right - left) / width > 0.86;
+    if (gap > lineHeight * 1.9 || gap < 0) {
+      blocks.push(block);
+      block = { text: value, top: current.y, bottom: current.y };
+      return;
+    }
+    block.text += wrapped ? ` ${value}` : `\n${value}`;
+    block.bottom = current.y;
+  });
+  if (block) blocks.push(block);
+  return blocks;
+}
+
+/**
  * The text of a PDF, paragraph by paragraph. Lines that were wrapped at the right margin are joined again, so the
  * text flows in the BexSign page instead of keeping the line breaks of the original page width.
  */
@@ -70,48 +149,9 @@ async function pdfText(buffer) {
   try {
     for (let n = 1; n <= Math.min(pdf.numPages, MAX_TEXT_PAGES); n++) {
       const page = await pdf.getPage(n);
-      const content = await page.getTextContent();
-      const lines = [];
-      let line = null;
-      const close = () => {
-        if (line && line.text.trim()) lines.push(line);
-        line = null;
-      };
-      for (const item of content.items) {
-        if (typeof item.str !== 'string') continue;
-        const x = item.transform[4];
-        const y = item.transform[5];
-        const height = item.height || 0;
-        if (line && Math.abs(y - line.y) > Math.max(2, (line.height || height || 10) * 0.6)) close();
-        if (!line) line = { text: '', y, left: x, right: x, height };
-        // A visible gap between two pieces on the same line is a space the PDF did not store
-        if (line.text && !/\s$/.test(line.text) && !/^\s/.test(item.str) && x - line.right > (height || 10) * 0.2) line.text += ' ';
-        line.text += item.str;
-        line.right = Math.max(line.right, x + (item.width || 0));
-        line.height = Math.max(line.height, height);
-        if (item.hasEOL) close();
-      }
-      close();
-      if (lines.length === 0) continue;
-      const left = Math.min(...lines.map((l) => l.left));
-      const width = Math.max(...lines.map((l) => l.right)) - left;
-      let text = '';
-      lines.forEach((current, i) => {
-        const value = current.text.replace(/\s+/g, ' ').trim();
-        if (i === 0) {
-          text = value;
-          return;
-        }
-        const previous = lines[i - 1];
-        const gap = previous.y - current.y;
-        const lineHeight = Math.max(previous.height, current.height, 8);
-        const wrapped = width > 0 && (previous.right - left) / width > 0.86;
-        // A larger gap (or a new column) starts a paragraph; a line that reached the right margin was wrapped
-        if (gap > lineHeight * 1.9 || gap < 0) text += `\n\n${value}`;
-        else if (wrapped) text += ` ${value}`;
-        else text += `\n${value}`;
-      });
-      pages.push(text);
+      const blocks = groupParagraphs(collectLines(await page.getTextContent()));
+      if (blocks.length === 0) continue;
+      pages.push(blocks.map((block) => block.text).join('\n\n'));
     }
   } finally {
     await loadingTask.destroy().catch(() => {});
@@ -142,6 +182,198 @@ async function pdfPageImages(buffer, { maxPages = MAX_IMAGE_PAGES, scale = 2 } =
       page.cleanup();
     }
     return pages;
+  } finally {
+    await loadingTask.destroy().catch(() => {});
+  }
+}
+
+/* ------------------------------------------------------------------- pictures inside a PDF */
+
+/** Two PDF transformation matrices, one applied after the other. */
+const multiplyMatrix = (m, n) => [
+  m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1],
+  m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3],
+  m[0] * n[4] + m[2] * n[5] + m[4], m[1] * n[4] + m[3] * n[5] + m[5]
+];
+
+/**
+ * Where every picture sits on a page: `[{ name, x, y, width, height }]` in PDF user space, y measured upwards
+ * from the foot of the page and (x, y) the bottom-left corner.
+ *
+ * A PDF does not say "put this picture here". It says "squash the unit square by this matrix, then paint",
+ * so the placement has to be followed through the save / restore / transform instructions of the page.
+ */
+async function embeddedImagePlacements(page, OPS) {
+  const operators = await page.getOperatorList();
+  const identity = [1, 0, 0, 1, 0, 0];
+  let matrix = identity.slice();
+  const saved = [];
+  const found = [];
+  for (let i = 0; i < operators.fnArray.length; i++) {
+    const fn = operators.fnArray[i];
+    const args = operators.argsArray[i];
+    if (fn === OPS.save) saved.push(matrix.slice());
+    else if (fn === OPS.restore) matrix = saved.pop() || identity.slice();
+    else if (fn === OPS.transform) matrix = multiplyMatrix(matrix, args);
+    else if (fn === OPS.paintImageXObject || fn === OPS.paintJpegXObject) {
+      const name = args && args[0];
+      // An inline picture carries its bytes in the instruction itself and has no name to look up
+      if (typeof name !== 'string') continue;
+      found.push({
+        name,
+        x: matrix[4],
+        y: matrix[5],
+        // A turned picture has its size in the other pair of the matrix
+        width: Math.abs(matrix[0]) || Math.abs(matrix[1]),
+        height: Math.abs(matrix[3]) || Math.abs(matrix[2])
+      });
+    }
+  }
+  return found;
+}
+
+/** One picture pdf.js has decoded, waited for by name. Answers null rather than hanging on a page that stalls. */
+function pageObject(page, name, timeoutMs = 8000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value || null);
+    };
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    try {
+      page.objs.get(name, finish);
+    } catch (err) {
+      finish(null);
+    }
+  });
+}
+
+/**
+ * A decoded pdf.js picture as PNG bytes, or null when its shape is one this server cannot read.
+ * pdf.js hands back either a bitmap or raw samples; `kind` says how the samples are packed.
+ */
+function imageObjectToPng(obj, createCanvas) {
+  const width = obj.width | 0;
+  const height = obj.height | 0;
+  if (!width || !height) return null;
+  const canvas = createCanvas(width, height);
+  const context = canvas.getContext('2d');
+
+  if (obj.bitmap) {
+    context.drawImage(obj.bitmap, 0, 0);
+    return canvas.toBuffer('image/png');
+  }
+
+  const data = obj.data;
+  if (!data) return null;
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  if (obj.kind === 3 && data.length >= rgba.length) {
+    // already red, green, blue and alpha
+    rgba.set(data.subarray(0, rgba.length));
+  } else if (obj.kind === 2 && data.length >= width * height * 3) {
+    for (let i = 0, j = 0; i < width * height; i++, j += 3) {
+      rgba[i * 4] = data[j];
+      rgba[i * 4 + 1] = data[j + 1];
+      rgba[i * 4 + 2] = data[j + 2];
+      rgba[i * 4 + 3] = 255;
+    }
+  } else if (obj.kind === 1) {
+    // one bit per pixel, packed into bytes and padded to a whole byte at the end of each row
+    const rowBytes = (width + 7) >> 3;
+    if (data.length < rowBytes * height) return null;
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const on = (data[y * rowBytes + (x >> 3)] >> (7 - (x & 7))) & 1;
+        const value = on ? 255 : 0;
+        const i = (y * width + x) * 4;
+        rgba[i] = value;
+        rgba[i + 1] = value;
+        rgba[i + 2] = value;
+        rgba[i + 3] = 255;
+      }
+    }
+  } else {
+    return null;
+  }
+
+  const image = context.createImageData(width, height);
+  image.data.set(rgba);
+  context.putImageData(image, 0, 0);
+  return canvas.toBuffer('image/png');
+}
+
+/** One picture from the document, sized against the column of text it sits in. */
+const embeddedImageHtml = (src, alt, widthPercent) =>
+  `<p style="margin:0 0 12px;"><img src="${escapeHtml(src)}" alt="${escapeHtml(alt)}" `
+  + `style="display:block;width:${widthPercent}%;max-width:100%;height:auto;" /></p>`;
+
+/** One paragraph of the document. The line breaks the PDF had inside a paragraph are kept. */
+const paragraphHtml = (text) => `<p style="margin:0 0 10px;">${escapeHtml(text).replace(/\n/g, '<br />')}</p>`;
+
+/**
+ * A PDF that has both words and pictures, as HTML for the editor: every paragraph and every picture in the order
+ * they appear down the page, so the sender sees the document they picked rather than its text alone.
+ *
+ * Answers null when the file has no picture worth keeping, and the caller then uses the plain text as before.
+ * `storePage(buffer, extension, contentType)` saves one picture and answers with its address.
+ */
+async function pdfRichContent(buffer, { storePage, label = 'document' } = {}) {
+  if (typeof storePage !== 'function') return null;
+  const pdfjs = await loadPdfjs();
+  const { createCanvas } = require('@napi-rs/canvas');
+  const loadingTask = await openPdf(buffer);
+  const pdf = await loadingTask.promise;
+  try {
+    const html = [];
+    let imageCount = 0;
+    for (let n = 1; n <= Math.min(pdf.numPages, MAX_TEXT_PAGES); n++) {
+      const page = await pdf.getPage(n);
+      const viewport = page.getViewport({ scale: 1 });
+      const lines = collectLines(await page.getTextContent());
+      // Pictures are placed against the width of the text beside them, so they keep their proportions on the sheet
+      const columnLeft = lines.length ? Math.min(...lines.map((l) => l.left)) : viewport.width * 0.1;
+      const columnRight = lines.length ? Math.max(...lines.map((l) => l.right)) : viewport.width * 0.9;
+      const columnWidth = Math.max(columnRight - columnLeft, 1);
+
+      const items = groupParagraphs(lines).map((block) => ({ y: block.top, html: paragraphHtml(block.text) }));
+
+      if (n <= MAX_EMBEDDED_IMAGE_PAGES && imageCount < MAX_EMBEDDED_IMAGES) {
+        const placements = await embeddedImagePlacements(page, pdfjs.OPS).catch(() => []);
+        // The same picture painted twice on a page is stored once and pointed at twice
+        const storedByName = new Map();
+        for (const placement of placements) {
+          if (imageCount >= MAX_EMBEDDED_IMAGES) break;
+          if (placement.width < MIN_EMBEDDED_IMAGE_PX || placement.height < MIN_EMBEDDED_IMAGE_PX) continue;
+          let src = storedByName.get(placement.name);
+          if (src === undefined) {
+            const object = await pageObject(page, placement.name);
+            const png = object ? imageObjectToPng(object, createCanvas) : null;
+            src = png ? await storePage(png, 'png', 'image/png') : null;
+            storedByName.set(placement.name, src);
+          }
+          if (!src) continue;
+          imageCount += 1;
+          const percent = Math.min(100, Math.max(
+            MIN_EMBEDDED_IMAGE_WIDTH_PCT,
+            Math.round((placement.width / columnWidth) * 100)
+          ));
+          items.push({
+            y: placement.y + placement.height,
+            html: embeddedImageHtml(src, `${label} - image ${imageCount}`, percent)
+          });
+        }
+      }
+
+      // Down the page: in PDF user space y grows upwards, so the largest y comes first
+      items.sort((a, b) => b.y - a.y);
+      html.push(...items.map((item) => item.html));
+      page.cleanup();
+    }
+    if (imageCount === 0) return null;
+    return { html: html.join('\n'), imageCount };
   } finally {
     await loadingTask.destroy().catch(() => {});
   }
@@ -427,6 +659,8 @@ async function extractText(buffer, name) {
  * What BexSign should put on the page for this file.
  *
  *   { kind: 'text',  text }   the words of the document
+ *   { kind: 'rich',  html }   a PDF that holds pictures as well as words: both, in the order they appear down
+ *                             the page. `text` is carried too, for a caller that wants the words alone.
  *   { kind: 'image', html }   a picture, or the pages of a scan, as <img> tags pointing at the doc bucket
  *   { kind: 'none' }          nothing could be read (an unsupported file, or a scan on a server that
  *                             cannot draw PDF pages)
@@ -447,6 +681,12 @@ async function readDocumentContent(buffer, name, { storePage = null } = {}) {
   const text = await extractText(buffer, name).catch(() => null);
   if (text) {
     const pages = ext === 'pdf' ? await pdfPageCount(buffer).catch(() => 1) : 1;
+    // A PDF that also holds pictures (a logo, a chart, a photograph) goes on the page with them in place.
+    // Anything that stops this - no storage, no canvas, an unreadable picture - leaves the text exactly as before.
+    if (ext === 'pdf' && storePage) {
+      const rich = await pdfRichContent(buffer, { storePage, label }).catch(() => null);
+      if (rich) return { kind: 'rich', html: rich.html, text, pages, images: rich.imageCount };
+    }
     return { kind: 'text', text, pages };
   }
 
@@ -479,6 +719,7 @@ module.exports = {
   pdfText,
   pdfPageCount,
   pdfPageImages,
+  pdfRichContent,
   docxText,
   docText,
   rtfText,

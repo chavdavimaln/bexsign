@@ -402,7 +402,8 @@ const acceptContentFiles = (req, res, next) => {
 // @route   POST /api/documents/extract-text
 // @desc    The contents of one or more uploaded files, as the editor should show them: the text of a PDF, Word,
 //          RTF or text file, or - for a picture and for a scan with no text layer - page images saved in the doc
-//          bucket and referenced from the returned HTML.
+//          bucket and referenced from the returned HTML. A PDF that holds pictures as well as words comes back
+//          as HTML with both, each picture stored in the bucket and placed where it sits on the page.
 // @access  Signed in (documents.create)
 router.post('/extract-text', guardDocument({ permission: 'documents.create' }), acceptContentFiles, async (req, res) => {
     const files = req.files || [];

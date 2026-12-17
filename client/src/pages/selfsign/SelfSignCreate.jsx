@@ -56,6 +56,7 @@ import {
   buildDocumentsForm
 } from '../../components/selfsign/selfSignApi';
 import { usePermissions } from '../../utils/permissions';
+import { readUploadedFiles } from '../../utils/fileContent';
 
 const STEPS = [
   { id: 'add', label: 'Add documents', hint: 'Upload, template or new' },
@@ -123,18 +124,38 @@ export default function SelfSignCreate() {
 
   /* ---------------------------------------------------------------- step 1: staging */
 
-  const addFiles = (files) => {
-    setStaged((prev) => [
-      ...prev,
-      ...files.map((file) => ({
-        key: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        name: /\.[a-z0-9]+$/i.test(file.name) ? file.name : `${file.name}.pdf`,
-        file,
-        documentText: '',
-        source: 'upload'
-      }))
-    ]);
+  /**
+   * The same entries, with what is inside each uploaded file read into `documentText`.
+   *
+   * Without this a self-signed upload is signed as an empty page: the file itself is stored, but the editor has
+   * nothing of it to show. The server reads the file exactly as it does for "Send for signatures", so a PDF
+   * arrives with its text and its pictures. A file BexSign cannot read keeps its empty text and can be written
+   * in the editor instead.
+   */
+  const withFileContents = async (entries) => {
+    const files = entries.map((entry) => entry.file).filter(Boolean);
+    if (files.length === 0) return entries;
+    const { byFile } = await readUploadedFiles(files);
+    return entries.map((entry) => {
+      const content = entry.file ? byFile.get(entry.file) : null;
+      return content && content.text ? { ...entry, documentText: content.text, pages: content.pages } : entry;
+    });
+  };
+
+  /** Uploaded files are staged at once, so the list answers straight away, and filled in when the read returns. */
+  const addFiles = async (files) => {
+    const entries = files.map((file) => ({
+      key: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      name: /\.[a-z0-9]+$/i.test(file.name) ? file.name : `${file.name}.pdf`,
+      file,
+      documentText: '',
+      source: 'upload'
+    }));
+    setStaged((prev) => [...prev, ...entries]);
     if (!title) setTitle(stripExtension(files[0].name));
+
+    const filled = new Map((await withFileContents(entries)).map((entry) => [entry.key, entry]));
+    setStaged((prev) => prev.map((entry) => filled.get(entry.key) || entry));
   };
 
   const addTemplates = (templates) => {
@@ -217,7 +238,7 @@ export default function SelfSignCreate() {
   const runAddToRecord = async (entries) => {
     setBusy(true);
     try {
-      applyResult(await addSelfSignDocuments(record.id, buildDocumentsForm(entries)));
+      applyResult(await addSelfSignDocuments(record.id, buildDocumentsForm(await withFileContents(entries))));
       showToast('success', `${entries.length} document${entries.length === 1 ? '' : 's'} added.`);
     } catch (err) {
       showToast('error', err.message);
@@ -250,8 +271,10 @@ export default function SelfSignCreate() {
     if (!target || !file) return;
     setBusy(true);
     try {
+      const [read] = await withFileContents([{ name: file.name, file, documentText: '' }]);
       const form = new FormData();
       form.set('name', file.name);
+      form.set('documentText', read.documentText || '');
       form.append('file', file, file.name);
       applyResult(await replaceSelfSignDocument(record.id, target.fileId, form));
       showToast('success', `"${target.name}" was replaced with ${file.name}.`);

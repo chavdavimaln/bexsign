@@ -76,6 +76,17 @@ function htmlToBlocks(html) {
     if (!name) continue;
     const attrs = token.slice(name.length + (closing ? 2 : 1), -1);
 
+    // A picture from the document body (a logo, a chart, a photograph). It becomes a block of its own, so the
+    // signed PDF and the copy attached to an email show it where it sits instead of losing it with the tag.
+    if (name === 'img' && !closing) {
+      const src = (/src\s*=\s*["']([^"']+)["']/i.exec(attrs) || [])[1];
+      if (src) {
+        const pct = parseFloat((/width\s*:\s*([\d.]+)%/i.exec(attrs) || [])[1]);
+        current = null;
+        blocks.push({ type: 'img', src, widthPercent: Number.isFinite(pct) ? pct : 100, runs: [] });
+      }
+      continue;
+    }
     if (name === 'br') {
       if (!current) startBlock('p');
       current.runs.push({ text: '\n', ...style() });
@@ -112,11 +123,43 @@ function htmlToBlocks(html) {
     if (closing && (name === 'ul' || name === 'ol')) current = null;
   }
 
-  return blocks.filter((block) => block.runs.some((run) => run.text.trim()) || block.type === 'p');
+  return blocks.filter((block) => block.runs.some((run) => run.text.trim()) || block.type === 'p' || block.type === 'img');
 }
 
-/** Draws the document body with its formatting (headings, bold, italic, underline, colour, alignment, lists). */
-function drawDocumentBody(doc, documentText, { left, width }) {
+/**
+ * The bytes of every picture a document body refers to, keyed by the src written in the body, ready for
+ * drawDocumentBody. Call it before building a PDF: pdfkit draws synchronously and cannot wait for storage.
+ * A picture that cannot be read is left out rather than failing the PDF - the document still goes out, with
+ * its wording intact and that one picture missing.
+ */
+async function loadBodyImages(documentText) {
+  const images = new Map();
+  const html = String(documentText || '');
+  if (!/<img/i.test(html)) return images;
+
+  const docBucket = require('./docBucket');
+  const sources = [...new Set([...html.matchAll(/<img[^>]*\ssrc\s*=\s*["']([^"']+)["']/gi)].map((m) => m[1]))];
+  for (const src of sources) {
+    try {
+      const data = src.startsWith('data:')
+        ? Buffer.from(src.slice(src.indexOf(',') + 1), 'base64')
+        : await docBucket.readByPath(src);
+      if (data && data.length > 0) images.set(src, data);
+      else console.warn(`[PDF] picture not found, left out of the document: ${src}`);
+    } catch (err) {
+      console.warn(`[PDF] picture could not be read, left out of the document: ${src} (${err.message})`);
+    }
+  }
+  return images;
+}
+
+/**
+ * Draws the document body with its formatting (headings, bold, italic, underline, colour, alignment, lists) and
+ * the pictures it holds. `images` maps the src of each picture to its bytes; load it with loadBodyImages before
+ * building the PDF, because pdfkit draws synchronously. A picture with no bytes is skipped and the text around
+ * it still prints, so a missing file never costs the document its wording.
+ */
+function drawDocumentBody(doc, documentText, { left, width, images }) {
   const isHtml = /<[a-z][\s\S]*>/i.test(documentText || '');
 
   if (!isHtml) {
@@ -145,6 +188,27 @@ function drawDocumentBody(doc, documentText, { left, width }) {
   };
 
   htmlToBlocks(documentText).forEach((block) => {
+    if (block.type === 'img') {
+      const data = images && images.get(block.src);
+      if (!data) return;
+      let picture = null;
+      try {
+        picture = doc.openImage(data);
+      } catch (err) {
+        return; // not an image this build of pdfkit can read: leave the rest of the document alone
+      }
+      let drawWidth = width * (Math.min(block.widthPercent, 100) / 100);
+      let drawHeight = picture.height * (drawWidth / picture.width);
+      const maxHeight = doc.page.height - doc.page.margins.top - doc.page.margins.bottom - 20;
+      if (drawHeight > maxHeight) {
+        drawWidth *= maxHeight / drawHeight;
+        drawHeight = maxHeight;
+      }
+      ensureSpace(doc, drawHeight + 8);
+      doc.image(data, left, doc.y, { width: drawWidth });
+      doc.y += drawHeight + 6;
+      return;
+    }
     const runs = block.runs.filter((run) => run.text !== '');
     if (runs.length === 0 || !runs.some((run) => run.text.trim())) {
       doc.moveDown(0.4);
@@ -1024,7 +1088,8 @@ function generateSignedDocumentPdf({
   completedAt = new Date(),
   statusLine = '',
   sender = {},
-  layout = null
+  layout = null,
+  bodyImages = null
 }) {
   const title = String(documentName || 'Document').replace(/\.pdf$/i, '');
   const positioned = usableLayout(layout, documentText);
@@ -1059,7 +1124,7 @@ function generateSignedDocumentPdf({
       doc.font('Helvetica-Bold').fontSize(18).fillColor(COLORS.text).text(title, left, doc.y, { width });
       doc.moveDown(0.6);
 
-      drawDocumentBody(doc, documentText, { left, width });
+      drawDocumentBody(doc, documentText, { left, width, images: bodyImages });
 
       if (sections.length > 0) {
         // Fields only (no field labels or headings), like the signed document in Zoho Sign
@@ -1236,5 +1301,6 @@ module.exports = {
   generateCompletionCertificatePdf,
   toPlainText,
   htmlToBlocks,
-  drawDocumentBody
+  drawDocumentBody,
+  loadBodyImages
 };
